@@ -9,13 +9,16 @@
 //! of its own that reads its input reports, and an XInput slot with no pad
 //! takes the next such pad (see [`pad_for`]).
 //!
-//! Input report 0x01 (USB, and Bluetooth as macOS hands it to Wine, 64
-//! bytes): the sticks at 1 to 4 (0 to 255, right and down larger), the
-//! triggers at 5 and 6, then at 8 the hat (low 4 bits: 0 up, clockwise to 7,
-//! 8 centred) and square, cross, circle, triangle (0x10 to 0x80), at 9 L1,
-//! R1, L2, R2, create, options, L3, R3 (0x01 to 0x80), at 10 PS and the
-//! touchpad (0x01, 0x02). Report 0x31 (Bluetooth in its full mode, as
-//! Windows gets it) is the same one byte later.
+//! Input report (dumped off a real pad over Bluetooth with
+//! `MACBOX_PAD_DUMP=1`: macOS always hands it over as 0x01, 64 bytes;
+//! a raw Bluetooth 0x31 lays the same fields right after the id): the
+//! sticks at 1 to 4 (0 to 255, right and down larger), at 5 the hat
+//! (low 4 bits: 0 up, clockwise to 7, 8 centred) with square, cross,
+//! circle, triangle (0x10, 0x20, 0x40, 0x80), at 6 L1, R1, L2, R2,
+//! PS, the touchpad click, L3, R3 (0x01, 0x02, 0x04, 0x08, 0x10,
+//! 0x20, 0x40, 0x80), at 7 create and options (0x01, 0x02), and at 8
+//! and 9 the L2 and R2 analogue triggers (0 to 255, 255 fully pulled).
+//! No rumble (the pad's output report is not written).
 //!
 //! Buttons as an Xbox pad's: cross A, circle B, square X, triangle Y,
 //! options Menu, create and the touchpad View. PS is not passed on. No
@@ -35,16 +38,17 @@ const DUALSENSE: [u16; 2] = [0x0ce6, 0x0df2];
 /// The pad state in a DualSense input report, or `None` for any other
 /// report.
 pub(super) fn parse(report: &[u8]) -> Option<PadState> {
+    // macOS hands USB and Bluetooth reports over with the same layout
+    // behind the report id (dumped off a real pad: the id is always
+    // 0x01; 0x31 is kept for a raw Bluetooth report).
     let at = match report.first()? {
-        0x01 => 1,
-        0x31 => 2,
+        0x01 | 0x31 => 1,
         _ => return None,
     };
     let r = report.get(at..at + 10)?;
-    // Down is larger in the report and negative on the console pad.
     let axis = |v: u8| ((f32::from(v) - 127.5) / 127.5).clamp(-1.0, 1.0);
     let trigger = |v: u8| f32::from(v) / 255.0;
-    let (face, shoulders, system) = (r[7], r[8], r[9]);
+    let (face, shoulders, system) = (r[4], r[5], r[6]);
     let dpad = match face & 0x0f {
         0 => UP,
         1 => UP | RIGHT,
@@ -63,22 +67,23 @@ pub(super) fn parse(report: &[u8]) -> Option<PadState> {
         (face, 0x80, Y),
         (shoulders, 0x01, LEFT_SHOULDER),
         (shoulders, 0x02, RIGHT_SHOULDER),
-        (shoulders, 0x10, VIEW),
-        (shoulders, 0x20, MENU),
         (shoulders, 0x40, LEFT_STICK),
         (shoulders, 0x80, RIGHT_STICK),
+        (system, 0x01, VIEW), // create
+        (system, 0x02, MENU), // options
     ];
     let mut buttons = bits
         .iter()
         .filter(|&&(byte, bit, _)| byte & bit != 0)
         .fold(dpad, |all, &(_, _, b)| all | b);
-    if system & 0x02 != 0 {
+    // The touchpad click doubles as a View press; PS is not passed on.
+    if shoulders & 0x20 != 0 {
         buttons |= VIEW;
     }
     Some(PadState {
         buttons,
-        left_trigger: trigger(r[4]),
-        right_trigger: trigger(r[5]),
+        left_trigger: trigger(r[7]),
+        right_trigger: trigger(r[8]),
         left_x: axis(r[0]),
         left_y: -axis(r[1]),
         right_x: axis(r[2]),
@@ -86,9 +91,15 @@ pub(super) fn parse(report: &[u8]) -> Option<PadState> {
     })
 }
 
-/// Whether a USB vendor and product is a pad read here.
+/// Whether the USB vendor and product is a pad read here.
 fn ours(vendor: u16, product: u16) -> bool {
     vendor == SONY && DUALSENSE.contains(&product)
+}
+
+/// Whether raw pad reports are dumped (for mapping them by hand).
+fn pad_dump() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("MACBOX_PAD_DUMP").is_some_and(|v| v != "0"))
 }
 
 #[cfg(windows)]
@@ -222,9 +233,7 @@ mod host {
             let path = unsafe {
                 let start = std::ptr::addr_of!((*detail).DevicePath).cast::<u16>();
                 let max = (size as usize - 4) / 2;
-                let Some(len) = (0..max).find(|&i| *start.add(i) == 0) else {
-                    continue;
-                };
+                let len = (0..max).find(|&i| *start.add(i) == 0).unwrap_or(max);
                 std::slice::from_raw_parts(start, len + 1).to_vec()
             };
             paths.push(path);
@@ -313,6 +322,12 @@ mod host {
                 count = count.wrapping_add(1);
                 *reading.lock().unwrap_or_else(|e| e.into_inner()) = Some((pad, count));
             }
+            // MACBOX_PAD_DUMP=1: the raw report every half second, so a real
+            // pad's layout can be read off button presses.
+            if super::pad_dump() && count % 60 == 0 {
+                let hex: Vec<String> = report[..got as usize].iter().take(40).map(|b| format!("{b:02x}")).collect();
+                tracing::info!(id = report[0], data = hex.join(" "), "HID pad: DualSense report dump");
+            }
         }
         *reading.lock().unwrap_or_else(|e| e.into_inner()) = None;
         tracing::info!("HID pad: DualSense reads ended (disconnected)");
@@ -325,12 +340,13 @@ mod host {
 mod tests {
     use super::*;
 
-    /// A report as the pad sends it at rest: sticks centred, hat centred.
+    /// A report as the pad sends it at rest (dumped off a real pad):
+    /// sticks centred on 7e/7f, hat centred on 8.
     fn at_rest() -> [u8; 64] {
         let mut r = [0u8; 64];
         r[0] = 0x01;
-        r[1..5].copy_from_slice(&[0x80, 0x80, 0x80, 0x80]);
-        r[8] = 0x08;
+        r[1..5].copy_from_slice(&[0x7e, 0x7e, 0x7f, 0x7e]);
+        r[5] = 0x08;
         r
     }
 
@@ -338,43 +354,66 @@ mod tests {
     fn a_dualsense_report_at_rest_is_a_pad_at_rest() {
         let pad = parse(&at_rest()).unwrap();
         assert_eq!(pad.buttons, 0);
-        assert!(pad.left_x.abs() < 0.01 && pad.left_y.abs() < 0.01);
+        assert!(pad.left_x.abs() < 0.02 && pad.left_y.abs() < 0.02);
         assert_eq!((pad.left_trigger, pad.right_trigger), (0.0, 0.0));
     }
 
     #[test]
     fn dualsense_buttons_become_xbox_buttons() {
         let mut r = at_rest();
-        r[8] = 0x20 | 0x80 | 0x02; // cross, triangle, hat right
-        r[9] = 0x01 | 0x20 | 0x80; // L1, options, R3
-        r[10] = 0x02; // touchpad
-        assert_eq!(parse(&r).unwrap().buttons, A | Y | RIGHT | LEFT_SHOULDER | MENU | RIGHT_STICK | VIEW);
-        r[8] = 0x10 | 0x40 | 0x07; // square, circle, hat up-left
-        r[9] = 0x02 | 0x10 | 0x40; // R1, create, L3
-        r[10] = 0x01; // PS: not passed on
-        assert_eq!(parse(&r).unwrap().buttons, X | B | UP | LEFT | RIGHT_SHOULDER | VIEW | LEFT_STICK);
+        // Cross (0x20), triangle (0x80), hat right (0x02).
+        r[5] = 0x20 | 0x80 | 0x02;
+        // L1 (0x01), L3 (0x40), options (byte 7, 0x02).
+        r[6] = 0x01 | 0x40;
+        r[7] = 0x02;
+        assert_eq!(
+            parse(&r).unwrap().buttons,
+            A | Y | RIGHT | LEFT_SHOULDER | LEFT_STICK | MENU
+        );
+        // Square (0x10), circle (0x40), hat up-left (0x07).
+        r[5] = 0x10 | 0x40 | 0x07;
+        // R1 (0x02), touchpad click (0x20) as View, R3 (0x80).
+        r[6] = 0x02 | 0x20 | 0x80;
+        // Create (0x01) as View.
+        r[7] = 0x01;
+        assert_eq!(
+            parse(&r).unwrap().buttons,
+            X | B | UP | LEFT | RIGHT_SHOULDER | RIGHT_STICK | VIEW
+        );
+        // PS (0x10) is not passed on.
+        r = at_rest();
+        r[6] = 0x10;
+        assert_eq!(parse(&r).unwrap().buttons, 0);
     }
 
     #[test]
-    fn dualsense_sticks_and_triggers_scale_with_up_positive() {
+    fn dualsense_triggers_read_their_analogue_bytes() {
         let mut r = at_rest();
-        r[1..7].copy_from_slice(&[0xff, 0x00, 0x00, 0xff, 0xff, 0x80]);
+        r[8] = 0xff; // L2 fully pulled
+        r[9] = 0x80; // R2 half pulled
         let pad = parse(&r).unwrap();
-        assert_eq!((pad.left_x, pad.left_y, pad.right_x, pad.right_y), (1.0, 1.0, -1.0, -1.0));
         assert_eq!(pad.left_trigger, 1.0);
         assert!((pad.right_trigger - 128.0 / 255.0).abs() < 1e-6);
+        // Pulling L2 must not light any face or menu button (the old
+        // mapping read byte 8 as the face byte, which fired A on L2).
+        assert_eq!(pad.buttons, 0);
     }
 
     #[test]
-    fn the_bluetooth_full_report_reads_one_byte_later() {
+    fn dualsense_sticks_scale_with_up_positive() {
+        let mut r = at_rest();
+        r[1..5].copy_from_slice(&[0xff, 0x00, 0x00, 0xff]);
+        let pad = parse(&r).unwrap();
+        assert_eq!((pad.left_x, pad.left_y, pad.right_x, pad.right_y), (1.0, 1.0, -1.0, -1.0));
+    }
+
+    #[test]
+    fn bluetooth_hands_the_same_layout_as_usb() {
         let usb = at_rest();
         let mut bt = [0u8; 78];
         bt[0] = 0x31;
-        bt[2..65].copy_from_slice(&usb[1..64]);
-        bt[9] = 0x28; // cross, hat centred
-        let mut usb_cross = usb;
-        usb_cross[8] = 0x28;
-        assert_eq!(parse(&bt), parse(&usb_cross));
+        bt[1..64].copy_from_slice(&usb[1..64]);
+        assert_eq!(parse(&bt), parse(&usb));
         assert_eq!(parse(&[0x05, 0, 0]), None);
     }
 

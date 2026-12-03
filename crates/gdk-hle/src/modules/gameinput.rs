@@ -1764,6 +1764,18 @@ mod host {
         }
     }
 
+    impl Host {
+        /// macOS port: a slot XInput leaves empty takes the next DualSense
+        /// read through HID (`gameinput_hid.rs`): the first empty slot the
+        /// first such pad, and so on.
+        fn hid_pad(&mut self, slot: usize) -> Option<PadState> {
+            let index = self.empty_until[..slot].iter().filter(|e| e.is_some()).count();
+            let (pad, packet) = super::hid::pad_for(index)?;
+            self.watch.pad(slot, Some((pad, packet)), now());
+            Some(pad)
+        }
+    }
+
     fn key_state(vk: u8) -> KeyState {
         KeyState {
             // SAFETY: plain query.
