@@ -2201,11 +2201,16 @@ fn unified() -> bool {
     use windows::Win32::Graphics::Direct3D12::{
         D3D12_FEATURE_ARCHITECTURE, D3D12_FEATURE_DATA_ARCHITECTURE,
     };
-    // Not decided until the adapter answers.
-    let (Some(host), Some([(_, local), (_, other)])) =
-        (crate::host::host(), crate::host::video_memory())
-    else {
+    // Not decided until the adapter answers. Wine with the native Metal
+    // bridge has no DXGI adapter to ask (`video_memory()` is None): the
+    // Mac's memory is unified all the same — one pool serves the CPU and
+    // the GPU — so assume UMA there rather than turning every
+    // RAM-pressure eviction path off (`ram_over`, `TEXTURE_TRIM`).
+    let Some(host) = crate::host::host() else {
         return false;
+    };
+    let Some([(_, local), (_, other)]) = crate::host::video_memory() else {
+        return true;
     };
     let mut a = D3D12_FEATURE_DATA_ARCHITECTURE::default();
     // SAFETY: the query writes its own structure of the given size.
