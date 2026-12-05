@@ -1647,6 +1647,162 @@ fn forget_uses(wrap_id: u64) {
     }
 }
 
+/// `MACBOX_METAL_COLD_EVICT`: nulls slot `index` of `h` the way
+/// [`forget_uses`] does, but without queueing a re-mirror; a later read of
+/// the slot rebuilds it through `mirror` (see `cold_rebuild`). Drops the
+/// slot's `Arc` of its texture so the eviction below can free the texture.
+fn cold_null_slot(h: &MetalHeap, index: u32) -> Option<std::sync::Arc<crate::metal::texture::MetalTexture>> {
+    let idx = index as usize;
+    let bit = 1u64 << (idx & 63);
+    let mut old_tex = None;
+    {
+        let mut stripe = h.slot_locks[(idx >> 8) & (SLOT_LOCKS - 1)].lock().unwrap_or_else(|e| e.into_inner());
+        if (h.tex_bits[idx >> 6].load(Ordering::Relaxed) & bit) != 0 {
+            old_tex = stripe.remove(&index);
+            if let Some(old) = &old_tex {
+                crate::metal::texture::remove_slot(old);
+            }
+        }
+    }
+    let null_view = h.slot_nulls[idx].load(Ordering::Relaxed);
+    let view = if null_view != 0 { null_view } else { stand_in(0).unwrap_or(0) };
+    h.slot_wraps[idx].store(0, Ordering::Relaxed);
+    h.set(index, Entry { view, ..Entry::default() }, false, old_tex.as_ref());
+    if let Some((_, addresses, _)) = &h.memory {
+        // SAFETY: the view addresses hold 16 bytes per slot.
+        unsafe { addresses.at.cast::<[u32; 4]>().add(idx).write([0; 4]) };
+    }
+    if let Some(strides) = &h.strides {
+        // SAFETY: the stride table holds a dword per slot.
+        unsafe { strides.at.cast::<u32>().add(idx).write(0) };
+    }
+    h.keys[idx].store(FORGOTTEN_KEY, Ordering::Release);
+    old_tex
+}
+
+/// `MACBOX_METAL_COLD_EVICT=1`: every pass (the reaper's, every few
+/// frames) gives up the textures of slots no shader has read for two
+/// windows (`metal::cold::is_cold`), at most `PER_PASS` of them. Depth,
+/// unordered-write and target textures stay. Each nulled slot is recorded
+/// in `metal::cold` for a read to rebuild.
+pub(crate) fn cold_evict_pass() {
+    if !crate::metal::cold::enabled() {
+        return;
+    }
+    const PER_PASS: usize = 2048;
+    const MIN_BYTES: u64 = 64 << 10;
+    let mut gave = 0usize;
+    let mut bytes = 0u64;
+    let mut n_tex = 0usize; // slots with a texture
+    let mut n_depth = 0usize;
+    let mut n_target = 0usize;
+    let mut n_small = 0usize;
+    let mut n_hot = 0usize;
+    let heaps: Vec<(u64, u64, usize)> = {
+        let heaps = super::SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+        heaps.iter().copied().collect()
+    };
+    for (start, step, at) in heaps {
+        // SAFETY: registered heaps are live while `SHADER_HEAPS` is held.
+        let heap = unsafe { &*(at as *const super::Heap) };
+        let Some(mh) = heap.metal.get().and_then(|m| m.as_ref()) else {
+            continue;
+        };
+        if mh.count == 0 {
+            continue;
+        }
+        for slot in 0..mh.count {
+            if gave >= PER_PASS {
+                break;
+            }
+            let idx = slot as usize;
+            let bit = 1u64 << (idx & 63);
+            if (mh.tex_bits[idx >> 6].load(Ordering::Relaxed) & bit) == 0 {
+                continue;
+            }
+            n_tex += 1;
+            // A depth or unordered view of the texture: not ours to drop.
+            if (mh.depth_bits[idx >> 6].load(Ordering::Relaxed) & bit) != 0
+                || (mh.texback_bits[idx >> 6].load(Ordering::Relaxed) & bit) != 0
+            {
+                n_depth += 1;
+                continue;
+            }
+            let t = {
+                let stripe = mh.slot_locks[(idx >> 8) & (SLOT_LOCKS - 1)].lock().unwrap_or_else(|e| e.into_inner());
+                stripe.get(&slot).cloned()
+            };
+            let Some(t) = t else {
+                continue;
+            };
+            if t.target || t.is_evicted() || t.is_gpu_written() {
+                n_target += 1;
+                continue;
+            }
+            if t.est_bytes < MIN_BYTES {
+                n_small += 1;
+                continue;
+            }
+            if !crate::metal::cold::is_cold(slot) {
+                n_hot += 1;
+                continue;
+            }
+            if let Some(old) = cold_null_slot(mh, slot) {
+                // Frees the texture once in-flight command buffers drop it.
+                crate::metal::texture::forget_at(old.memory as u64);
+                crate::metal::texture::unview(&old);
+                crate::metal::cold::note_evicted(at, slot, start, step);
+                gave += 1;
+                bytes += t.est_bytes;
+            }
+        }
+    }
+    tracing::info!(
+        gave,
+        mib = bytes >> 20,
+        n_tex,
+        n_depth,
+        n_target,
+        n_small,
+        n_hot,
+        "cold eviction pass (MACBOX_METAL_COLD_EVICT)"
+    );
+}
+
+/// `MACBOX_METAL_COLD_EVICT`: rebuilds (a few per frame) the evicted slots
+/// whose reads came in, re-mirroring them from the title's descriptors so
+/// their textures are made and uploaded again.
+pub(crate) fn cold_rebuild(recs: Vec<(usize, u32, u64, u64)>) {
+    if recs.is_empty() {
+        return;
+    }
+    let heaps: Vec<(u64, u64, usize)> = {
+        let heaps = super::SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+        heaps.iter().copied().collect()
+    };
+    for (at, slot, start, step) in recs {
+        let Some(&(_, _, heap_at)) = heaps.iter().find(|&&(_, _, a)| a == at) else {
+            continue; // the heap is gone: nothing to rebuild
+        };
+        // SAFETY: the heap is registered (matched above) so it is live.
+        let heap = unsafe { &*(heap_at as *const super::Heap) };
+        let Some(mh) = heap.metal.get().and_then(|m| m.as_ref()) else {
+            continue;
+        };
+        if slot >= mh.count {
+            continue;
+        }
+        // SAFETY: the slot's descriptor, as `mirror` reads it back itself.
+        let addr = start.wrapping_add(u64::from(slot) * step);
+        let handle = if addr != 0 {
+            unsafe { std::ptr::read_unaligned(addr as *const u64) }
+        } else {
+            0
+        };
+        mh.mirror(slot, handle);
+    }
+}
+
 type LateEntry = (usize, u32, Entry, Option<Arc<crate::metal::texture::MetalTexture>>);
 
 /// Entries for the GPU to write ([`MetalHeap::set`]): heap, slot, entry,

@@ -110,7 +110,7 @@ pub(crate) struct MetalTexture {
     /// Last frame this texture was looked up or bound (`evict_unused` LRU).
     last_used: AtomicU64,
     /// Estimated GPU memory footprint in bytes (for cache budgeting).
-    est_bytes: u64,
+    pub(crate) est_bytes: u64,
     /// The write watch on its memory, attached lazily while viewed (detached
     /// when `live_slots == 0` or `gpu_written` so dead textures leave `GUARDS`).
     tracked: Mutex<Option<crate::watch::Tracked>>,
@@ -449,6 +449,24 @@ static VIEWED: RwLock<Vec<ViewedEntry>> = RwLock::new(Vec::new());
 /// `sync_heaps` uploads them before the submission that first references them.
 static HAS_UNTRIED: AtomicBool = AtomicBool::new(false);
 static UNTRIED: Mutex<Vec<Arc<MetalTexture>>> = Mutex::new(Vec::new());
+
+/// `MACBOX_METAL_COLD_EVICT`: drops `t` from [`VIEWED`] at once (the sweep
+/// only removes idle entries after `DETACH_AGE` frames), so a cold-evicted
+/// texture's `Arc` is released as soon as no in-flight command buffer holds
+/// it. A racing `add_slot` re-lists the texture itself.
+pub(crate) fn unview(t: &Arc<MetalTexture>) {
+    let mut viewed = VIEWED.write().unwrap_or_else(|e| e.into_inner());
+    if let Some(i) = viewed.iter().position(|e| std::sync::Arc::ptr_eq(&e.tex, t)) {
+        let entry = viewed.swap_remove(i);
+        entry.tex.listed.store(false, Ordering::Release);
+        // Re-check in case `add_slot` raced before `listed` cleared.
+        if entry.tex.live_slots.load(Ordering::Acquire) > 0 && !entry.tex.gpu_written.load(Ordering::Relaxed) {
+            if !entry.tex.listed.swap(true, Ordering::AcqRel) {
+                viewed.push(ViewedEntry { tex: entry.tex, bit: AtomicU32::new(u32::MAX) });
+            }
+        }
+    }
+}
 
 /// Whether newly bound CPU-fed textures are waiting for their first upload.
 pub(crate) fn has_untried() -> bool {
@@ -1378,6 +1396,13 @@ impl MetalTexture {
     #[inline]
     pub(crate) fn is_evicted(&self) -> bool {
         self.evicted.load(Ordering::Acquire)
+    }
+
+    /// Whether the GPU wrote the texture (render target, depth, unordered
+    /// access): its content lives only in Metal memory and it cannot be
+    /// given up (`MACBOX_METAL_COLD_EVICT`).
+    pub(crate) fn is_gpu_written(&self) -> bool {
+        self.gpu_written.load(Ordering::Relaxed)
     }
 
     #[inline]

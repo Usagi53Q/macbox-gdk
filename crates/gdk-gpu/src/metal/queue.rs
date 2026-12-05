@@ -229,10 +229,16 @@ fn try_state() -> Option<std::sync::MutexGuard<'static, State>> {
 
 /// At a present of frame `frame` (called on `macbox metal submit` or after
 /// `flush_submits`, so all prior submissions are already committed): reaps
-/// finished deferred frees.
+/// finished deferred frees, and (between submissions, so no mark is lost)
+/// hands the frame's heap-slot read marks to the cold-eviction pass.
 fn note_present_on_submit(frame: u64) {
     if super::metal().is_none() {
         return;
+    }
+    if super::cold::enabled() {
+        let reads = crate::shadow::take_reads();
+        let rebuilds = super::cold::on_reads(reads);
+        crate::descriptor::metal::cold_rebuild(rebuilds);
     }
     let t0 = stats_timing_on().then(std::time::Instant::now);
     let last = COMPLETION.lock().unwrap_or_else(|e| e.into_inner()).last;
