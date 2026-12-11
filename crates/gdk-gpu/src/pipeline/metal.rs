@@ -220,7 +220,11 @@ pub(crate) struct MetalPipeline {
     /// Lazy `rectangle_gs` variant for no-input-layout `TRIANGLE`-topology PSOs
     /// that the title draws with `IASetPrimitiveTopology(RECTANGLE_LIST)` (D3D12X).
     rect_gs_src: std::sync::Mutex<Option<Box<RectGsSource>>>,
-    rect_gs: std::sync::OnceLock<Option<(Handle, GeometrySizes)>>,
+    /// `None` = not built yet or the last build failed (retried on the next
+    /// draw, so a pipeline archive landing later can still succeed);
+    /// `Some(None)` = the build genuinely cannot work (source unmet);
+    /// `Some(Some(..))` = built and cached.
+    rect_gs: std::sync::Mutex<Option<Option<(Handle, GeometrySizes)>>>,
 }
 
 struct RectGsSource {
@@ -238,21 +242,55 @@ impl MetalPipeline {
         if let Some(s) = self.geometry {
             return Some((self.handle, s));
         }
-        *self.rect_gs.get_or_init(|| {
-            let src = self.rect_gs_src.lock().unwrap_or_else(|e| e.into_inner()).take()?;
-            let m = crate::metal::metal()?;
-            let gs = gdk_shader::emit::rectangle_gs(&src.vs_dxil).ok()?;
-            let p = m
-                .render_pipeline(
-                    Program::Geometry { vertex: &src.vs_container, geometry: &gs },
-                    src.ps_container.as_deref(),
-                    &src.targets,
-                    &[],
-                )
-                .ok()?;
+        let mut state = self.rect_gs.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(cached @ Some(_)) = *state {
+            return cached;
+        }
+        // Not built yet, or the last attempt failed: retry. A pipeline archive
+        // landing between draws can turn an earlier failure into a success.
+        let built = (|| {
+            let Some(src) = self.rect_gs_src.lock().unwrap_or_else(|e| e.into_inner()).take() else {
+                // The creation conditions did not hold for this pipeline; no
+                // source will ever appear, so stop retrying.
+                tracing::debug!("rect_gs: source unavailable (creation conditions unmet)");
+                return Some(None);
+            };
+            let Some(m) = crate::metal::metal() else {
+                tracing::warn!("rect_gs: metal unavailable, will retry");
+                return None; // transient: retry on the next draw
+            };
+            let gs = match gdk_shader::emit::rectangle_gs(&src.vs_dxil) {
+                Ok(g) => g,
+                Err(e) => {
+                    tracing::warn!(error = %e, "rect_gs: emit failed, will retry");
+                    return None; // transient: retry (bitcode optimizer load, archives)
+                }
+            };
+            let p = match m.render_pipeline(
+                Program::Geometry { vertex: &src.vs_container, geometry: &gs },
+                src.ps_container.as_deref(),
+                &src.targets,
+                &[],
+            ) {
+                Ok(p) => p,
+                Err(e) => {
+                    tracing::warn!(error = ?e, "rect_gs: render_pipeline refused, will retry");
+                    return None; // transient: retry
+                }
+            };
             MADE[3].fetch_add(1, Ordering::Relaxed);
-            Some((p.handle, p.threads))
-        })
+            tracing::debug!("rect_gs: built");
+            Some(Some((p.handle, p.threads)))
+        })();
+        match built {
+            // Definitive outcome (built, or source can never exist): cache it.
+            Some(outcome) => {
+                *state = Some(outcome);
+                outcome
+            }
+            // Transient failure: leave `None` so the next draw retries.
+            None => None,
+        }
     }
 }
 
@@ -687,7 +725,7 @@ impl MetalPipeline {
                     rect_inputs: Vec::new(),
                     static_samplers: compute_samplers,
                     rect_gs_src: std::sync::Mutex::new(None),
-                    rect_gs: std::sync::OnceLock::new(),
+                    rect_gs: std::sync::Mutex::new(None),
                 })),
                 Err(e) => {
                     tracing::warn!(error = %e, ?shaders, "metal: compute pipeline refused");
@@ -777,7 +815,7 @@ impl MetalPipeline {
             rect_inputs,
             static_samplers,
             rect_gs_src: std::sync::Mutex::new(rect_gs_src),
-            rect_gs: std::sync::OnceLock::new(),
+            rect_gs: std::sync::Mutex::new(None),
         }))
     }
 }
