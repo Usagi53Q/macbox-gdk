@@ -258,11 +258,16 @@ d MACBOX_KEYMAP pc
 d MACBOX_TEXTURE_BACK 1
 d MACBOX_METAL_OPT_CB_STORES 1
 d MACBOX_METAL_BUFFER_CACHE 1
-# Decommit freed mimalloc arenas promptly under Wine so multi-thread bursts
-# (shader translation, descriptor sync, streaming) do not retain gigabytes of
-# cold swapped-out Untagged segments over long sessions.
-d MIMALLOC_PURGE_DELAY 0
-d MIMALLOC_PURGE_DECOMMITS 1
+# Decommit freed mimalloc arenas under Wine so multi-thread bursts (shader
+# translation, descriptor sync, streaming) do not retain gigabytes of cold
+# swapped-out Untagged segments over long sessions. Under UMA the GPU shares
+# these pages: an immediate decommit (PURGE_DELAY 0, DECOMMITS 1) pulls
+# mappings out under a still-live GPU reference and macOS reports a BIF0 page
+# fault, freezing the picture while sound goes on (gpuEvent-wine-*.ips,
+# restart_reason BIF0 page fault). Keep the delay long and decommits off —
+# memory pressure still trims via the texture/heap paths, which fence first.
+d MIMALLOC_PURGE_DELAY 5000
+d MIMALLOC_PURGE_DECOMMITS 0
 d MIMALLOC_ARENA_EAGER_COMMIT 0
 # Pin deferred CPU-only XMem title commits in wired RAM via mlock (with a
 # hard host headroom cap) so macOS cannot compress or swap active game memory.
